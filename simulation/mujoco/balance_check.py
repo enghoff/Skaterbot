@@ -70,8 +70,14 @@ class SimRig:
         wheel_gain: float = 1.0,
         leg_lag_s: float = 0.0,
         leg_gain: float = 1.0,
+        chip_pull: float = 0.0,
     ):
         self.ctl, self.m = ctl, ctl.m
+        # How hard the chip pulls its gravity to its accelerometer, a second. Off, its
+        # gravity is the truth; the robot's is about 0.05, and 0.5 to 1.2 on a bad boot
+        # (policy_loop.ChipPull).
+        self.chip_pull = chip_pull
+        self.chip_g: np.ndarray | None = None
         # The wheels' torque as the motor makes it: the command, scaled and through a
         # first-order lag. launch_check.py's HandRig gives the measured values; here
         # they are off, the torque being the command at once.
@@ -175,6 +181,7 @@ class SimRig:
         if self.broken == "wheel":
             self.tau[4] = -self.tau[4]
         d.ctrl[self.act] = self.tau
+        before = d.qvel[0:3].copy()
         mujoco.mj_step(self.m, d)
         if self.held_at is not None:
             d.qpos[0:2] = self.held_at[0:2]
@@ -185,6 +192,12 @@ class SimRig:
         rot = d.xmat[self.ctl.base].reshape(3, 3)
         w = d.qvel[3:6].copy()
         g = rot.T @ np.array([0.0, 0.0, -G])
+        if self.chip_pull > 0.0:
+            # What an accelerometer calls down: gravity less the torso's speeding up.
+            felt = g - rot.T @ ((d.qvel[0:3] - before) / dt)
+            c = g if self.chip_g is None else self.chip_g
+            c = c - np.cross(w, c) * dt + (felt - c) * self.chip_pull * dt
+            self.chip_g = g = c * G / np.linalg.norm(c)
         self.past.append((self.t, w, g))
         for report, period in self.periods.items():
             if self.t >= self.next_imu[report]:

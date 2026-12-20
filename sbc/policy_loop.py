@@ -259,6 +259,201 @@ class Attitude:
         self.restarted = False
 
 
+# The chip can come out of power-on pulling its gravity to its accelerometer ten times
+# as hard as it usually does, and then, rocking, it reads about half the tilt there is:
+# it takes the robot's speeding up for tilt the other way. On 18 November 2026 at 17:17
+# and on two power-ons of 19 December the robot rocked at about 0.5 Hz, on two of the
+# three growing until it was lifted. Fitted over the logs, the pull was 0.5 to 1.2 of the
+# difference a second on those and under 0.2 on every other run, and on the first of 19
+# December it went from 0.7 to 0.03 by itself within a second, 61 s after power-on, the
+# robot doing nothing new. What sets it is inside the chip and not known; its accuracy
+# flags and its reports' rates say nothing, and nor does standing still. So it is
+# measured while the robot balances: over PULL_WINDOW_S, how far the chip's pitch moved
+# from what the gyro turned, against how far the difference and the wheels' speeding up
+# would have pulled it.
+PULL_WINDOW_S = 0.5
+PULL_FORGET_S = 6.0
+# Replayed over the logs, with PULL_EVIDENCE seen, the bad boots passed PULL_HARD 3.4 to
+# 5.9 s after taking over, and nine good runs, 30 minutes of balancing, came to 0.41 at
+# most; the first of 19 December, its chip eased, touched 0.50 once, for 0.7 s.
+PULL_HARD = 0.5
+PULL_EASED = 0.3
+PULL_EVIDENCE = 1e-3
+# Not measured just after a take-over, spinning, going over, or with a wheel near its top
+# speed, when the wheels do not say how the torso speeds up.
+PULL_SETTLE_S = 0.3
+PULL_SPIN_RAD_S = 2.0
+PULL_WHEEL_RAD_S = 45.0
+PULL_TILT_RAD = math.radians(25.0)
+# The IMU's height above the axles, near enough, for how its own speed changes.
+IMU_ABOVE_AXLE_M = 0.2
+# While it pulls hard, gravity is carried by the gyro instead and drawn to the chip's this
+# much of the difference a second: 0.2 lets 0.04 of a 0.5 Hz error through, and keeps the
+# gyro's drift under a degree. Spinning, the gyro read once a step strays sooner.
+CARRY_PULL = 0.2
+CARRY_PULL_SPINNING = 1.0
+# Only the slow part of what the two differ by is put right, through this lag: the chip's
+# pull is wrong at 0.5 Hz, and given whole, the carried gravity comes sooner than the
+# chip's reports, which made the tremor of driving at 6 Hz three times as large in MuJoCo.
+CARRY_LAG_S = 0.1
+# Further than this from the chip the carried one is taken for wrong, and starts over.
+CARRY_LOST_RAD = math.radians(20.0)
+# From one to the other over this long, so that the policy sees no step.
+CARRY_BLEND_S = 0.5
+
+
+class ChipPull:
+    """How hard the chip is pulling its gravity to its accelerometer, per second, and
+    while that is too hard, its gravity put right, slowly, by gravity carried on the gyro.
+    A chip working as it should is passed on untouched. `hard` is which, and `pull` the measure."""
+
+    def __init__(self, wheel_radius: float):
+        self.wheel_radius = wheel_radius
+        self.hard = False
+        self.pull = 0.0
+        self.share = 0.0  # of the carried gravity in what is given
+        self.xy = self.xx = 0.0
+        self.at: float | None = None
+        self.restart()
+
+    def restart(self) -> None:
+        """The carried gravity afresh from the chip's; what was measured is kept."""
+        self.g: tuple[float, float, float] | None = None
+        self.age = 0.0
+        # The carried gravity less the chip's at the last gyro report, and which that was.
+        self.off = (0.0, 0.0, 0.0)
+        self.slow = (0.0, 0.0, 0.0)  # the same through CARRY_LAG_S
+        self.turned_at: float | None = None
+        # After a gap, the last gravity report from before it ended.
+        self.gap_from: float | None = None
+        self.unmeasured()
+
+    def unmeasured(self) -> None:
+        self.driven = 0.0
+        self.turned = self.apart = 0.0
+        # (when, the chip's pitch less the gyro's, the difference summed, speed over g)
+        self.window: deque = deque()
+
+    def read(
+        self,
+        now,
+        w,
+        chip,
+        believed: bool,
+        fb: dict | None,
+        handled: bool = False,
+        heard: tuple[float, float] | None = None,
+    ) -> np.ndarray:
+        """Gravity to go by. `believed` is whether `chip` is the chip's own report, `fb`
+        the motors' reports while the policy balances on the floor, else None, and
+        `handled` that the policy has not got the robot: it may be lying down or thrown
+        about, so the carried gravity keeps close to the chip's, and the next take-over
+        starts from there. Replayed, the fall of 19 December 2026 left it 15 degrees out.
+        `heard` is when the gyro and the gravity report came in, now if not given. What
+        the robot turned with the gyro silent or the loop held up was not seen, but the
+        chip saw it: across such a gap the carried gravity moves as the chip's does, until
+        the first gravity report after it. Without, 0.3 s of silence in MuJoCo, on a chip
+        pulling hard, ended in a fall."""
+        gap = 0.0 if self.at is None else now - self.at
+        self.at = now
+        gyro_at, gravity_at = heard or (now, now)
+        blind = False
+        if gap > CARRY_STEP_MAX_S or now - gyro_at > CARRY_STEP_MAX_S:
+            blind = True
+            self.gap_from = gravity_at
+        elif self.gap_from is not None:
+            blind = True
+            if gravity_at > self.gap_from:
+                self.gap_from = None
+        dt = min(max(gap, 0.0), CARRY_STEP_MAX_S)
+        # Written out, as numpy on three numbers costs the Pi a millisecond a step.
+        cx, cy, cz = (float(x) for x in chip)
+        wx, wy, wz = (float(x) for x in w)
+        spinning = abs(wx * cx + wy * cy + wz * cz) > PULL_SPIN_RAD_S
+        if self.g is None:
+            self.g = (cx, cy, cz)
+        elif blind:
+            x, y, z = cx + self.off[0], cy + self.off[1], cz + self.off[2]
+            size = math.sqrt(x * x + y * y + z * z)
+            self.g = (x / size, y / size, z / size)
+        else:
+            x, y, z = self.g
+            # At first the mean of what the chip has said, then a slow pull to it.
+            pull = CARRY_PULL_SPINNING if spinning else CARRY_PULL
+            near = dt * max(pull, 1.0 / (self.age + 0.5)) if believed else 0.0
+            nx = x - (wy * z - wz * y) * dt
+            ny = y - (wz * x - wx * z) * dt
+            nz = z - (wx * y - wy * x) * dt
+            nx, ny, nz = (
+                nx + (cx - nx) * near,
+                ny + (cy - ny) * near,
+                nz + (cz - nz) * near,
+            )
+            size = math.sqrt(nx * nx + ny * ny + nz * nz)
+            self.g = (nx / size, ny / size, nz / size)
+            self.age = 0.0 if handled else self.age + dt
+            with_chip = (nx * cx + ny * cy + nz * cz) / size
+            if believed and with_chip < math.cos(CARRY_LOST_RAD):
+                self.restart()
+                self.g = (cx, cy, cz)
+        if not blind and gyro_at != self.turned_at:
+            self.turned_at = gyro_at
+            self.off = (self.g[0] - cx, self.g[1] - cy, self.g[2] - cz)
+        near = dt / (CARRY_LAG_S + dt)
+        ox, oy, oz = self.off
+        sx, sy, sz = self.slow
+        sx, sy, sz = sx + (ox - sx) * near, sy + (oy - sy) * near, sz + (oz - sz) * near
+        self.slow = (sx, sy, sz)
+        over = -self.g[2] < math.cos(PULL_TILT_RAD)
+        if (
+            fb is None
+            or not believed
+            or spinning
+            or over
+            or blind
+            or self._flat_out(fb)
+        ):
+            self.unmeasured()
+        else:
+            self._measure(now, dt, wy, math.atan2(cx, -cz), fb)
+        step = dt / CARRY_BLEND_S
+        self.share = min(max(self.share + (step if self.hard else -step), 0.0), 1.0)
+        if self.share == 0.0:
+            return chip
+        x, y, z = cx + sx * self.share, cy + sy * self.share, cz + sz * self.share
+        size = math.sqrt(x * x + y * y + z * z)
+        return np.array([x / size, y / size, z / size])
+
+    @staticmethod
+    def _flat_out(fb: dict) -> bool:
+        return max(abs(fb[j].v) for j in st.WHEELS) > PULL_WHEEL_RAD_S
+
+    def _measure(self, now, dt, rate, pitch, fb) -> None:
+        self.driven += dt
+        if self.driven < PULL_SETTLE_S:
+            return
+        apart = pitch - math.atan2(self.g[0], -self.g[2])
+        self.turned += rate * dt
+        self.apart += apart * dt
+        speed = ground_speed(fb, rate, self.wheel_radius) + IMU_ABOVE_AXLE_M * rate
+        here = (now, pitch - self.turned, self.apart, speed / GRAVITY_M_S2)
+        self.window.append(here)
+        if now - self.window[0][0] < PULL_WINDOW_S:
+            return
+        while now - self.window[0][0] > PULL_WINDOW_S + PERIOD_S:
+            self.window.popleft()
+        then = self.window[0]
+        moved = here[1] - then[1]
+        pulled = -((here[2] - then[2]) + (here[3] - then[3]))
+        keep = math.exp(-dt / PULL_FORGET_S)
+        self.xy = self.xy * keep + pulled * moved * dt
+        self.xx = self.xx * keep + pulled * pulled * dt
+        if self.xx < PULL_EVIDENCE:
+            return
+        self.pull = self.xy / self.xx
+        self.hard = self.pull > (PULL_EASED if self.hard else PULL_HARD)
+
+
 def nose_down(g: np.ndarray) -> float:
     """The torso's pitch from gravity's direction, radians, nose down positive."""
     return math.atan2(g[0], -g[2])
@@ -2154,6 +2349,7 @@ class Stepper:
         self.balancer = balancer
         self.imu = imu
         self.attitude = Attitude(imu)
+        self.chip_pull = ChipPull(balancer.meta["wheel_radius"])
         self.rig = rig
         self.guard = guard
         self.clock = clock
@@ -2198,8 +2394,9 @@ class Stepper:
         latest = self.rig.latest
         return all(j in latest and latest[j].at >= self.asked_at for j in st.JOINTS)
 
-    def look(self):
-        """Every motor's report and the IMU, in the torso's frame, checked."""
+    def look(self, balancing: bool = False, handled: bool = True):
+        """Every motor's report and the IMU, in the torso's frame, checked. `balancing`,
+        the policy has the robot, on the floor; `handled`, it has not got it at all."""
         now = self.clock()
         fb = dict(self.rig.latest)
         self.guard.trouble = {}
@@ -2216,11 +2413,34 @@ class Stepper:
                         f"{self.attitude.doubted_for:.1f} s"
                     )
                 self.attitude.believe_anyway()
+        g = self.steadied(now, fb if balancing else None, w, g, handled)
         self.guard.check(now, fb, g)
         if self.guard.recover:
             self.revive(now)
         self.tell(now)
         return now, fb, w, g
+
+    def steadied(self, now: float, fb: dict | None, w, g, handled: bool) -> np.ndarray:
+        """Gravity by way of ChipPull, and into the log when it takes over or lets go."""
+        pull = self.chip_pull
+        was = pull.hard
+        believed = self.attitude.doubted_for == 0.0
+        heard = (self.rig.imu["gyro"][0], self.rig.imu["gravity"][0])
+        g = pull.read(now, w, g, believed, fb, handled, heard)
+        if pull.hard != was:
+            words = (
+                f"IMU: the chip pulls its gravity to its accelerometer at "
+                f"{pull.pull:.2f} a second: "
+                + (
+                    "too hard to balance on, so carried on the gyro; power-cycle the robot"
+                    if pull.hard
+                    else "back to usual, and believed again"
+                )
+            )
+            self.recoveries.append(words)
+            if self.writer:
+                self.writer.write({"k": "n", "h": round(now, 6), "imu pull": words})
+        return g
 
     def revive(self, now: float) -> None:
         """A motor in a fault state is disabled, and on the floor at speed that is a
@@ -2278,7 +2498,12 @@ class Stepper:
         deadline = t0 + REPORT_WAIT_S
         while not self.heard_all() and self.clock() < deadline:
             self.nap()
-        now, fb, w, g = self.look()
+        now, fb, w, g = self.look(
+            balancing=override is None
+            and self.send_commands
+            and not getattr(self.balancer, "busy", False),
+            handled=override is not None or not self.send_commands,
+        )
         if self.last_step is not None:
             gap = now - self.last_step
             self.gaps.append(gap)

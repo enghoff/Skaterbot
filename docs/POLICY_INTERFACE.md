@@ -309,6 +309,18 @@ after the policy has taken over count, each once. In `sbc/policy_loop.py`,
   the gyro has turned the last one believed, or more than 20 per cent off 9.8 m/s² long,
   is not believed; the gyro carries the last one for up to 1.5 s, and past that a robot
   that is driving is let down gently.
+* **A chip that pulls its gravity too hard to its accelerometer is not balanced on**
+  (`ChipPull`, for every run). On some power-ons (18 November 2026, two on 19 December)
+  the BNO085 draws its gravity to its accelerometer at 0.5 to 1.2 of the difference a
+  second, where it usually does under 0.2, so a rocking robot, speeding up the way it
+  leans, reads about half its tilt, and rocked at 0.5 Hz, twice growing until lifted. What
+  sets it is inside the chip and not known; once it went by itself, 61 s after power-on.
+  It cannot be seen standing still, so the loop measures it from the wheels while the
+  policy balances, 3.4 to 5.9 s on those logs, and then, until it eases, puts the slow part
+  of the chip's gravity right by gravity carried on the gyro.
+  The run's log has an `imu pull` note each way. A chip in order is passed on untouched.
+  `tools/test_chip_pull.py` has the tests and `launch_check.py --chip-pull 1` the fault.
+  On the robot since 20 December 2026, AND NOT YET DRIVEN THERE.
 * Each press, refusal, crouch, trigger and hand-back is a note in the run's log, so
   the seconds before each are kept however long the run.
 

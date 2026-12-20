@@ -628,6 +628,13 @@ def main() -> int:
         default=WHEEL_ARMATURE_KG_M2,
         help="kg m2 on each wheel's joint; 0 for what the run trained on",
     )
+    ap.add_argument(
+        "--chip-pull",
+        type=float,
+        default=0.0,
+        help="how hard the IMU pulls its gravity to its accelerometer, a second: 1 is a "
+        "bad boot of the robot's (policy_loop.ChipPull); 0 reads gravity true",
+    )
     args = ap.parse_args()
     cfg, onnx = drive.load_run(args.run)
     if args.wheel_armature > 0.0:
@@ -647,6 +654,7 @@ def main() -> int:
             wheel_gain=args.wheel_gain,
             leg_lag_s=args.leg_lag_ms / 1000,
             leg_gain=args.leg_gain,
+            chip_pull=args.chip_pull,
         ),
     )
     print(
